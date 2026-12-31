@@ -5,6 +5,7 @@ import {
   QueryRecord,
   ReverseLookupResult,
 } from "@/shared/types/dictionary";
+import type { DownloadOptions } from "@/shared/types/download";
 import type { GenerationPreview } from "@/shared/services/llm-service";
 
 export const currentResultAtom = atom<DictionaryLookupResult | null>(null);
@@ -40,6 +41,9 @@ export const reverseLookupAtom = atom<ReverseLookupResult | null>(null);
  * such a lookup reports the failure instead of waiting forever.
  */
 export const dictionaryPathSettledAtom = atom(false);
+
+// Both entry points use the app-level dialog, even when the settings tab unmounts.
+export const dictionaryDownloadAtom = atom<DownloadOptions | null>(null);
 
 export const queryHistoryAtom = atomWithStorage<QueryRecord[]>(
   "aictionary-query-history",

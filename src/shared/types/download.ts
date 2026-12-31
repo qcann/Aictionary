@@ -36,6 +36,7 @@ export interface DownloadOptions {
   url: string;
   filePath: string;
   maxRetries?: number;
+  onStart?: (id: string) => void;
   onProgress?: (progress: DownloadProgress) => void;
   onComplete?: (result: DownloadComplete) => void;
   onError?: (error: DownloadError) => void;
@@ -48,11 +49,11 @@ export interface DownloadOptions {
 }
 
 export interface DownloadState {
-  isDownloading: boolean;
-  isVerifying: boolean;
-  isExtracting: boolean;
-  progress: DownloadProgress | null;
-  extractProgress: ExtractProgress | null;
-  error: string | null;
-  retryAttempt: number;
+  phase: "downloading" | "stopping" | "verifying" | "extracting" | "complete" | "error";
+  id?: string;
+  stopFailed?: boolean;
+  progress?: DownloadProgress;
+  extractProgress?: ExtractProgress;
+  error?: string;
+  retryAttempt?: number;
 }

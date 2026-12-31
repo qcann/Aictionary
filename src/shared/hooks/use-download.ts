@@ -1,173 +1,78 @@
-import { useState, useCallback, useRef } from "react";
-import { downloadFile } from "@/shared/services/download-service";
-import type {
-  DownloadOptions,
-  DownloadState,
-  DownloadProgress,
-  DownloadComplete,
-  DownloadError,
-  DownloadRetry,
-  ExtractProgress,
-} from "@/shared/types/download";
+import { useEffect, useState } from "react";
+import { downloadFile, stopDownload } from "@/shared/services/download-service";
+import type { DownloadOptions, DownloadState } from "@/shared/types/download";
 
-export function useDownload() {
-  const [state, setState] = useState<DownloadState>({
-    isDownloading: false,
-    isVerifying: false,
-    isExtracting: false,
-    progress: null,
-    extractProgress: null,
-    error: null,
-    retryAttempt: 0,
-  });
+const initial: DownloadState = { phase: "downloading" };
 
-  const downloadPromiseRef = useRef<Promise<DownloadComplete> | null>(null);
+export function useDownload(
+  options: DownloadOptions | null,
+  onClose: () => void,
+  onSuccess?: () => void
+) {
+  const [state, setState] = useState(initial);
 
-  const handleProgress = useCallback((progress: DownloadProgress) => {
-    setState((prev) => ({
-      ...prev,
-      progress,
-      error: null,
-    }));
-  }, []);
+  useEffect(() => {
+    if (!options) {
+      setState(initial);
+      return;
+    }
 
-  const handleComplete = useCallback((_result: DownloadComplete) => {
-    setState((prev) => ({
-      ...prev,
-      isDownloading: false,
-      error: null,
-    }));
-  }, []);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    downloadFile({
+      ...options,
+      onStart: (id) => {
+        setState({ phase: "downloading", id });
+        options.onStart?.(id);
+      },
+      onProgress: (progress) => {
+        setState((prev) => ({ ...prev, progress }));
+        options.onProgress?.(progress);
+      },
+      onRetry: (retry) => {
+        setState((prev) => ({ ...prev, retryAttempt: retry.attempt }));
+        options.onRetry?.(retry);
+      },
+      onComplete: (result) => {
+        if (options.gunzip) {
+          setState({ phase: options.gunzip.expectedSha256 ? "verifying" : "extracting" });
+        }
+        options.onComplete?.(result);
+      },
+      onVerifyProgress: (extractProgress) => {
+        setState({ phase: "verifying", extractProgress });
+        options.onVerifyProgress?.(extractProgress);
+      },
+      onExtractProgress: (extractProgress) => {
+        setState({ phase: "extracting", extractProgress });
+        options.onExtractProgress?.(extractProgress);
+      },
+    })
+      .then((result) => {
+        if (!result) return onClose();
+        setState({ phase: "complete" });
+        onSuccess?.();
+        timer = setTimeout(onClose, 1500);
+      })
+      .catch((error) => setState({ phase: "error", error: String(error) }));
 
-  const handleError = useCallback((error: DownloadError) => {
-    setState((prev) => ({
-      ...prev,
-      isDownloading: false,
-      isVerifying: false,
-      isExtracting: false,
-      error: error.message,
-    }));
-  }, []);
+    return () => clearTimeout(timer);
+  }, [options]);
 
-  const handleRetry = useCallback((retry: DownloadRetry) => {
-    setState((prev) => ({
-      ...prev,
-      retryAttempt: retry.attempt,
-    }));
-  }, []);
+  async function stop() {
+    const { id, phase } = state;
+    if (!id || phase !== "downloading") return;
+    setState({ ...state, phase: "stopping", stopFailed: false });
+    try {
+      await stopDownload(id);
+    } catch {
+      // The transfer may have finished while the stop request was in flight.
+      setState((prev) =>
+        prev.id === id && prev.phase === "stopping"
+          ? { ...prev, phase: "downloading", stopFailed: true }
+          : prev
+      );
+    }
+  }
 
-  const handleVerifyProgress = useCallback((progress: ExtractProgress) => {
-    setState((prev) => ({
-      ...prev,
-      isVerifying: true,
-      extractProgress: progress,
-    }));
-  }, []);
-
-  const handleExtractProgress = useCallback((progress: ExtractProgress) => {
-    setState((prev) => ({
-      ...prev,
-      isVerifying: false,
-      isExtracting: true,
-      extractProgress: progress,
-    }));
-  }, []);
-
-  const handleExtractComplete = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      isVerifying: false,
-      isExtracting: false,
-      extractProgress: null,
-    }));
-  }, []);
-
-  const startDownload = useCallback(
-    async (options: DownloadOptions): Promise<DownloadComplete> => {
-      setState({
-        isDownloading: true,
-        isVerifying: false,
-        isExtracting: false,
-        progress: null,
-        extractProgress: null,
-        error: null,
-        retryAttempt: 0,
-      });
-
-      const promise = downloadFile({
-        ...options,
-        onProgress: (progress) => {
-          handleProgress(progress);
-          options.onProgress?.(progress);
-        },
-        onComplete: (result) => {
-          handleComplete(result);
-          options.onComplete?.(result);
-        },
-        onError: (error) => {
-          handleError(error);
-          options.onError?.(error);
-        },
-        onRetry: (retry) => {
-          handleRetry(retry);
-          options.onRetry?.(retry);
-        },
-        onVerifyProgress: (progress) => {
-          handleVerifyProgress(progress);
-          options.onVerifyProgress?.(progress);
-        },
-        onExtractProgress: (progress) => {
-          handleExtractProgress(progress);
-          options.onExtractProgress?.(progress);
-        },
-        onExtractComplete: () => {
-          handleExtractComplete();
-          options.onExtractComplete?.();
-        },
-      });
-
-      downloadPromiseRef.current = promise;
-
-      try {
-        return await promise;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        setState((prev) => ({
-          ...prev,
-          isDownloading: false,
-          isVerifying: false,
-          isExtracting: false,
-          error: message,
-        }));
-        throw error;
-      }
-    },
-    [
-      handleProgress,
-      handleComplete,
-      handleError,
-      handleRetry,
-      handleVerifyProgress,
-      handleExtractProgress,
-      handleExtractComplete,
-    ]
-  );
-
-  const reset = useCallback(() => {
-    setState({
-      isDownloading: false,
-      isVerifying: false,
-      isExtracting: false,
-      progress: null,
-      extractProgress: null,
-      error: null,
-      retryAttempt: 0,
-    });
-  }, []);
-
-  return {
-    ...state,
-    startDownload,
-    reset,
-  };
+  return { ...state, stop };
 }

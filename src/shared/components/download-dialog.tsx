@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -16,8 +15,7 @@ import { useDownload } from "@/shared/hooks/use-download";
 import type { DownloadOptions } from "@/shared/types/download";
 
 interface DownloadDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
   downloadOptions: DownloadOptions | null;
   onSuccess?: () => void;
 }
@@ -31,66 +29,24 @@ function formatBytes(bytes: number): string {
 }
 
 export function DownloadDialog({
-  open,
-  onOpenChange,
+  onClose,
   downloadOptions,
   onSuccess,
 }: DownloadDialogProps) {
   const { t } = useTranslation();
-  const {
-    isDownloading,
-    isVerifying,
-    isExtracting,
-    progress,
-    extractProgress,
-    error,
-    retryAttempt,
-    startDownload,
-    reset,
-  } = useDownload();
-
-  useEffect(() => {
-    if (open && downloadOptions) {
-      startDownload({
-        ...downloadOptions,
-        onComplete: (result) => {
-          downloadOptions.onComplete?.(result);
-          if (!downloadOptions.gunzip) {
-            setTimeout(() => {
-              onSuccess?.();
-              onOpenChange(false);
-              reset();
-            }, 1500);
-          }
-        },
-        onExtractComplete: () => {
-          downloadOptions.onExtractComplete?.();
-          setTimeout(() => {
-            onSuccess?.();
-            onOpenChange(false);
-            reset();
-          }, 1500);
-        },
-      }).catch(() => {
-        // Error is already tracked in state
-      });
-    }
-  }, [open, downloadOptions]);
-
-  const canClose = !isDownloading && !isVerifying && !isExtracting;
+  const { phase, id, progress, extractProgress, error, retryAttempt = 0, stop, stopFailed } =
+    useDownload(downloadOptions, onClose, onSuccess);
+  const isDownloading = phase === "downloading" || phase === "stopping";
+  const isVerifying = phase === "verifying";
+  const isExtracting = phase === "extracting";
+  const canClose = phase === "complete" || phase === "error";
   const showProgress = progress && progress.total > 0;
 
-  const handleClose = () => {
-    if (canClose) {
-      onOpenChange(false);
-      reset();
-    }
-  };
-
   return (
-    <Dialog open={open} onOpenChange={canClose ? onOpenChange : undefined}>
+    <Dialog open={!!downloadOptions} onOpenChange={canClose ? onClose : undefined}>
       <DialogContent
         className="sm:max-w-md"
+        showCloseButton={canClose}
         onPointerDownOutside={(e) => {
           if (!canClose) {
             e.preventDefault();
@@ -105,15 +61,7 @@ export function DownloadDialog({
         <DialogHeader>
           <DialogTitle>{t("download.dialog.title")}</DialogTitle>
           <DialogDescription>
-            {isExtracting
-              ? t("download.dialog.extracting")
-              : isVerifying
-              ? t("download.dialog.verifying")
-              : isDownloading
-              ? t("download.dialog.downloading")
-              : error
-              ? t("download.dialog.error")
-              : t("download.dialog.complete")}
+            {t(stopFailed ? "download.dialog.stop_error" : `download.dialog.${phase}`)}
           </DialogDescription>
         </DialogHeader>
 
@@ -124,11 +72,11 @@ export function DownloadDialog({
             </Alert>
           ) : (
             <>
-              {retryAttempt > 0 && (
+              {phase === "downloading" && retryAttempt > 0 && (
                 <div className="text-sm text-muted-foreground text-center">
                   {t("download.dialog.retry", {
                     attempt: retryAttempt,
-                    maxRetries: downloadOptions?.maxRetries || 3,
+                    maxRetries: downloadOptions?.maxRetries ?? 3,
                   })}
                 </div>
               )}
@@ -190,7 +138,7 @@ export function DownloadDialog({
                 </div>
               )}
 
-              {!isDownloading && !isVerifying && !isExtracting && !error && (
+              {phase === "complete" && (
                 <div className="text-center text-sm font-medium text-green-600 dark:text-green-500">
                   {t("download.dialog.complete")}
                 </div>
@@ -200,9 +148,15 @@ export function DownloadDialog({
         </div>
 
         <DialogFooter>
-          <Button onClick={handleClose} disabled={!canClose} variant="outline">
-            {t("download.dialog.close")}
-          </Button>
+          {isDownloading ? (
+            <Button onClick={stop} disabled={!id || phase === "stopping"} variant="outline">
+              {t(phase === "stopping" ? "download.dialog.stopping" : "download.dialog.cancel")}
+            </Button>
+          ) : (
+            <Button onClick={onClose} disabled={!canClose} variant="outline">
+              {t("download.dialog.close")}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

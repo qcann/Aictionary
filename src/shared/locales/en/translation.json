@@ -565,7 +565,9 @@
       "complete": "Download complete!",
       "error": "Download failed",
       "close": "Close",
-      "cancel": "Cancel",
+      "cancel": "Stop download",
+      "stopping": "Stopping…",
+      "stop_error": "Could not stop the download. Please try again.",
       "verifying": "Verifying checksum..."
     }
   }

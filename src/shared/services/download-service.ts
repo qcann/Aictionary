@@ -1,77 +1,48 @@
 import { getRuntimeNetworkSettings } from "@/shared/state/network-runtime";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   DownloadOptions,
   DownloadComplete,
   DownloadProgress,
-  DownloadError,
   DownloadRetry,
   ExtractProgress,
 } from "@/shared/types/download";
 
+export function stopDownload(id: string) {
+  return invoke<void>("stop_download", { id });
+}
+
+// Only the command result settles a download. A stopped transfer returns null.
 export async function downloadFile(
   options: DownloadOptions
-): Promise<DownloadComplete> {
+): Promise<DownloadComplete | null> {
   const { url, filePath, maxRetries = 3 } = options;
-
-  const unlistenProgress = await listen<DownloadProgress>(
-    "download-progress",
-    (event) => {
-      options.onProgress?.(event.payload);
-    }
-  );
-
-  const unlistenComplete = await listen<DownloadComplete>(
-    "download-complete",
-    (event) => {
-      options.onComplete?.(event.payload);
-    }
-  );
-
-  const unlistenError = await listen<DownloadError>("download-error", (event) => {
-    options.onError?.(event.payload);
-  });
-
-  const unlistenRetry = await listen<DownloadRetry>("download-retry", (event) => {
-    options.onRetry?.(event.payload);
-  });
-
-  let unlistenVerifyProgress: (() => void) | null = null;
-  let unlistenExtractProgress: (() => void) | null = null;
-  let unlistenExtractComplete: (() => void) | null = null;
-
-  if (options.gunzip) {
-    unlistenVerifyProgress = await listen<ExtractProgress>(
-      "verify-progress",
-      (event) => {
-        options.onVerifyProgress?.(event.payload);
-      }
-    );
-
-    unlistenExtractProgress = await listen<ExtractProgress>(
-      "extract-progress",
-      (event) => {
-        options.onExtractProgress?.(event.payload);
-      }
-    );
-
-    unlistenExtractComplete = await listen("extract-complete", () => {
-      options.onExtractComplete?.();
-    });
+  const unlisten: UnlistenFn[] = [];
+  async function track<T>(name: string, callback?: (payload: T) => void) {
+    if (callback) unlisten.push(await listen<T>(name, (event) => callback(event.payload)));
   }
 
   try {
-    const result = await invoke<DownloadComplete>("download_file", {
+    await track<{ id: string }>("download-start", ({ id }) => options.onStart?.(id));
+    await track<DownloadProgress>("download-progress", options.onProgress);
+    await track<DownloadRetry>("download-retry", options.onRetry);
+
+    const result = await invoke<DownloadComplete | null>("download_file", {
       args: {
         url,
         filePath,
         maxRetries,
+        expectedSha256: options.gunzip?.expectedSha256,
         network: getRuntimeNetworkSettings(),
       },
     });
+    if (!result) return null;
+    options.onComplete?.(result);
 
     if (options.gunzip) {
+      await track<ExtractProgress>("verify-progress", options.onVerifyProgress);
+      await track<ExtractProgress>("extract-progress", options.onExtractProgress);
       await invoke<string>("extract_gzip", {
         args: {
           gzipPath: result.filePath,
@@ -79,17 +50,14 @@ export async function downloadFile(
           expectedSha256: options.gunzip.expectedSha256 ?? null,
         },
       });
+      options.onExtractComplete?.();
     }
-
     return result;
+  } catch (error) {
+    options.onError?.({ message: String(error) });
+    throw error;
   } finally {
-    unlistenProgress();
-    unlistenComplete();
-    unlistenError();
-    unlistenRetry();
-    unlistenVerifyProgress?.();
-    unlistenExtractProgress?.();
-    unlistenExtractComplete?.();
+    for (const off of unlisten) off();
   }
 }
 

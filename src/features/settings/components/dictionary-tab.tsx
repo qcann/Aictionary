@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSetAtom } from "jotai";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { openPath } from "@tauri-apps/plugin-opener";
@@ -11,11 +12,10 @@ import { Label } from "@/components/ui/label";
 import { useSettings } from "@/features/settings/hooks/use-settings";
 import { formatDistanceToNow } from "date-fns";
 import { FolderOpen } from "lucide-react";
-import { DownloadDialog } from "@/shared/components/download-dialog";
+import { dictionaryDownloadAtom } from "@/shared/state/dictionary";
 import { planDictionaryDownload } from "@/shared/services/dictionary-download";
 import { getDictionaryMetadata } from "@/shared/services/dictionary-service";
 import type { DictionaryMetadata } from "@/shared/types/dictionary";
-import type { DownloadOptions } from "@/shared/types/download";
 import { MIN_FULL_DICTIONARY_ENTRIES } from "@/shared/constants/dictionary";
 import { isIosHost } from "@/shared/lib/platform";
 
@@ -24,9 +24,7 @@ export function DictionaryTab() {
   const { settings, updateDictionary } = useSettings();
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
-  const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
-  const [downloadOptions, setDownloadOptions] =
-    useState<DownloadOptions | null>(null);
+  const setDownloadOptions = useSetAtom(dictionaryDownloadAtom);
   const [metadata, setMetadata] = useState<DictionaryMetadata | null>(null);
 
   const cachePath = settings.dictionary.cachePath.trim();
@@ -119,23 +117,15 @@ export function DictionaryTab() {
 
     setIsRefreshing(true);
     try {
-      const { options } = await planDictionaryDownload(
-        settings.dictionary.cachePath,
-        {
-          onComplete: (result) => {
-            console.log("Dictionary downloaded:", result);
-          },
-          onExtractComplete: () => {
-            console.log("Dictionary extracted successfully");
-          },
-        }
-      );
-
-      setDownloadOptions(options);
-      setDownloadDialogOpen(true);
+      const { options } = await planDictionaryDownload(cachePath, {
+        onExtractComplete: () =>
+          toast.success(t("settings.dictionary.toast.redownload_success")),
+      });
+      setDownloadOptions((current) => current ?? options);
     } catch (error) {
       console.warn("Failed to fetch dictionary release:", error);
       toast.error(t("settings.dictionary.toast.redownload_error"));
+    } finally {
       setIsRefreshing(false);
     }
   };
@@ -153,16 +143,8 @@ export function DictionaryTab() {
     }
   };
 
-  const handleDownloadSuccess = () => {
-    const timestamp = new Date().toISOString();
-    updateDictionary({ lastUpdated: timestamp });
-    toast.success(t("settings.dictionary.toast.redownload_success"));
-    setIsRefreshing(false);
-  };
-
   return (
-    <>
-      <div className="flex flex-col">
+    <div className="flex flex-col">
         <Section
           title={t("settings.dictionary.cache.title")}
           description={t("settings.dictionary.why.items.0")}
@@ -269,14 +251,6 @@ export function DictionaryTab() {
               </Button>
             </div>
           </Section>
-      </div>
-
-      <DownloadDialog
-        open={downloadDialogOpen}
-        onOpenChange={setDownloadDialogOpen}
-        downloadOptions={downloadOptions}
-        onSuccess={handleDownloadSuccess}
-      />
-    </>
+    </div>
   );
 }

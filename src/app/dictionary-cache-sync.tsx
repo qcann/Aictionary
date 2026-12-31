@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
-import { useSetAtom } from "jotai";
+import { useAtom, useSetAtom } from "jotai";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useSettings } from "@/features/settings/hooks/use-settings";
 import { planDictionaryDownload } from "@/shared/services/dictionary-download";
 import { DownloadDialog } from "@/shared/components/download-dialog";
-import type { DownloadOptions } from "@/shared/types/download";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,7 +18,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { MIN_FULL_DICTIONARY_ENTRIES } from "@/shared/constants/dictionary";
 import { isIosHost } from "@/shared/lib/platform";
-import { dictionaryPathSettledAtom } from "@/shared/state/dictionary";
+import { dictionaryDownloadAtom, dictionaryPathSettledAtom } from "@/shared/state/dictionary";
 
 /**
  * Ensures the dictionary cache path is populated once when the app boots.
@@ -31,8 +30,7 @@ import { dictionaryPathSettledAtom } from "@/shared/state/dictionary";
 export function DictionaryCacheSync() {
   const { t } = useTranslation();
   const { settings, updateDictionary } = useSettings();
-  const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
-  const [downloadOptions, setDownloadOptions] = useState<DownloadOptions | null>(null);
+  const [downloadOptions, setDownloadOptions] = useAtom(dictionaryDownloadAtom);
   const [resolvedCachePath, setResolvedCachePath] = useState<string | null>(null);
   /**
    * "missing" = the user never downloaded the dictionary, so there is nothing
@@ -175,17 +173,8 @@ export function DictionaryCacheSync() {
     }
 
     try {
-      const { options } = await planDictionaryDownload(resolvedCachePath, {
-        onComplete: (result) => {
-          console.log("Dictionary re-downloaded:", result);
-        },
-        onExtractComplete: () => {
-          console.log("Dictionary re-extracted successfully");
-        },
-      });
-
-      setDownloadOptions(options);
-      setDownloadDialogOpen(true);
+      const { options } = await planDictionaryDownload(resolvedCachePath);
+      setDownloadOptions((current) => current ?? options);
     } catch (error) {
       console.warn("Failed to re-download dictionary cache:", error);
       toast.error(t("settings.dictionary.toast.redownload_error"));
@@ -195,8 +184,7 @@ export function DictionaryCacheSync() {
   return (
     <>
       <DownloadDialog
-        open={downloadDialogOpen}
-        onOpenChange={setDownloadDialogOpen}
+        onClose={() => setDownloadOptions(null)}
         downloadOptions={downloadOptions}
         onSuccess={handleDownloadSuccess}
       />

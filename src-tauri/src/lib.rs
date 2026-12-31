@@ -161,6 +161,7 @@ pub fn run() {
 
     builder
         .manage(http::HttpRequests::default())
+        .manage(download::Downloads::default())
         .setup(|_app| {
             #[cfg(desktop)]
             {
@@ -214,6 +215,7 @@ pub fn run() {
             export::export_query_metrics,
             // Download commands
             download::download_file,
+            download::stop_download,
             download::extract_gzip,
             download::fetch_text_file,
             // Audio cache commands
