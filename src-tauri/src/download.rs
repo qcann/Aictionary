@@ -1,12 +1,16 @@
 use crate::net::{http_client_builder, NetworkSettings};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use reqwest::{header, Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,34 +39,35 @@ pub struct DownloadArgs {
     pub url: String,
     pub file_path: String,
     pub max_retries: Option<u32>,
+    pub expected_sha256: Option<String>,
     #[serde(default)]
     pub network: NetworkSettings,
 }
 
 async fn download_with_progress(
-    app: AppHandle,
-    url: &str,
-    dest_path: &Path,
-    max_retries: u32,
-    network: &NetworkSettings,
+    args: &DownloadArgs,
+    progress: impl Fn(DownloadProgress),
+    retry: impl Fn(u32, u32),
+    verify: impl Fn(ExtractProgress) + Send + 'static,
 ) -> Result<u64, String> {
+    let max_retries = args.max_retries.unwrap_or(3);
+    let dest = PathBuf::from(&args.file_path);
     let mut attempt = 0;
     let mut last_error = String::new();
 
     while attempt <= max_retries {
         if attempt > 0 {
-            app.emit(
-                "download-retry",
-                serde_json::json!({
-                    "attempt": attempt,
-                    "maxRetries": max_retries
-                }),
-            )
-            .ok();
+            retry(attempt, max_retries);
         }
 
-        match try_download(&app, url, dest_path, network).await {
-            Ok(total_bytes) => return Ok(total_bytes),
+        match try_download(&progress, args).await {
+            Ok(download) => {
+                return tauri::async_runtime::spawn_blocking(move || {
+                    download.publish(&dest, verify)
+                })
+                .await
+                .map_err(|e| format!("Verification task failed: {e}"))?;
+            }
             Err(err) => {
                 last_error = err;
                 attempt += 1;
@@ -81,12 +86,148 @@ async fn download_with_progress(
     ))
 }
 
-async fn try_download(
-    app: &AppHandle,
+struct PendingDownload {
+    size: u64,
+    sha256: Option<String>,
+}
+
+impl PendingDownload {
+    fn publish(self, dest: &Path, verify: impl Fn(ExtractProgress)) -> Result<u64, String> {
+        let part = dest.with_added_extension("part");
+        let meta = part.with_added_extension("json");
+        if let Some(expected) = self.sha256 {
+            let actual = compute_sha256(verify, &part, self.size)?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                let _ = remove_metadata(&meta);
+                let _ = fs::remove_file(&part);
+                return Err(format!(
+                    "Checksum mismatch for downloaded dictionary: expected {expected}, got {actual}"
+                ));
+            }
+        }
+        fs::rename(&part, dest).map_err(|e| format!("Failed to rename downloaded file: {e}"))?;
+        let _ = remove_metadata(&meta);
+        Ok(self.size)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeMetadata {
+    // The same archive may be served through both latest and versioned URLs.
+    sha256: String,
+    etag: String,
+    total_size: u64,
+}
+
+fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| s.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x7e)))
+}
+
+fn single_header(response: &Response, name: header::HeaderName) -> Option<&str> {
+    let mut values = response.headers().get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl ResumeMetadata {
+    fn load(path: &Path, sha256: Option<&str>, offset: u64) -> Option<Self> {
+        let saved: Self = serde_json::from_reader(File::open(path).ok()?).ok()?;
+        (valid_sha256(&saved.sha256)
+            && sha256.is_none_or(|hash| saved.sha256.eq_ignore_ascii_case(hash))
+            && strong_etag(&saved.etag)
+            && (1..=saved.total_size).contains(&offset))
+        .then_some(saved)
+    }
+
+    fn accepts(&self, response: &Response, offset: u64) -> bool {
+        let end = self.total_size - 1;
+        let expected = format!("bytes {offset}-{end}/{}", self.total_size);
+        single_header(response, header::CONTENT_RANGE)
+            .is_some_and(|r| r.eq_ignore_ascii_case(&expected))
+            && single_header(response, header::ETAG) == Some(self.etag.as_str())
+            && response
+                .content_length()
+                .is_none_or(|n| n == self.total_size - offset)
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_added_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        fs::rename(tmp, path)
+    }
+}
+
+fn remove_metadata(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+async fn request_download(
+    client: &Client,
     url: &str,
-    dest_path: &Path,
-    network: &NetworkSettings,
-) -> Result<u64, String> {
+    saved: Option<ResumeMetadata>,
+    offset: u64,
+) -> reqwest::Result<(Response, Option<ResumeMetadata>)> {
+    let get = || client.get(url).header(header::ACCEPT_ENCODING, "identity");
+    if let Some(saved) = saved {
+        let response = get()
+            .header(header::RANGE, format!("bytes={offset}-"))
+            .header(header::IF_RANGE, &saved.etag)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT if saved.accepts(&response, offset) => {
+                return Ok((response, Some(saved)));
+            }
+            // Fall back to a full GET even if no retries remain.
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {}
+            _ => return Ok((response, None)),
+        }
+    }
+    Ok((get().send().await?, None))
+}
+
+async fn try_download(
+    progress: &impl Fn(DownloadProgress),
+    args: &DownloadArgs,
+) -> Result<PendingDownload, String> {
+    let dest_path = Path::new(&args.file_path);
+    let part = dest_path.with_added_extension("part");
+    let meta = part.with_added_extension("json");
+    let offset = match fs::metadata(&part) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("Failed to inspect partial file: {e}")),
+    };
+    let sha256 = args
+        .expected_sha256
+        .as_deref()
+        .filter(|hash| valid_sha256(hash));
+    let saved = ResumeMetadata::load(&meta, sha256, offset);
+    if let Some(record) = saved.as_ref().filter(|record| offset == record.total_size) {
+        // A previous process may have exited during verification.
+        progress(DownloadProgress {
+            downloaded: offset,
+            total: offset,
+            percentage: 100.0,
+        });
+        return Ok(PendingDownload {
+            size: offset,
+            sha256: Some(record.sha256.clone()),
+        });
+    }
+
+    let network = &args.network;
     let client = http_client_builder(
         network.proxy_mode,
         Some(&network.proxy_url),
@@ -95,10 +236,7 @@ async fn try_download(
     .timeout(std::time::Duration::from_secs(300))
     .build()
     .map_err(|e| e.to_string())?;
-
-    let response = client
-        .get(url)
-        .send()
+    let (response, resumed) = request_download(&client, &args.url, saved, offset)
         .await
         .map_err(|e| format!("Failed to send request: {}", e))?;
 
@@ -106,63 +244,99 @@ async fn try_download(
         return Err(format!("HTTP error: {}", response.status()));
     }
 
-    let total_size = response.content_length().unwrap_or(0);
+    let headers = response.headers();
+    if headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err("Unexpected content encoding for download".into());
+    }
 
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
     }
 
-    let mut file = File::create(dest_path).map_err(|e| format!("Failed to create file: {}", e))?;
+    let (mut file, mut downloaded, total_size, expected) = if let Some(record) = resumed {
+        let file = File::options()
+            .append(true)
+            .open(&part)
+            .map_err(|e| format!("Failed to open partial file: {e}"))?;
+        if file.metadata().map_err(|e| e.to_string())?.len() != offset {
+            return Err("Partial file changed during download".into());
+        }
+        (file, offset, record.total_size, Some(record.sha256))
+    } else {
+        if response.status() != StatusCode::OK || headers.contains_key(header::CONTENT_RANGE) {
+            return Err(format!(
+                "Expected a full download, got {}",
+                response.status()
+            ));
+        }
+        if response.content_length() == Some(0) {
+            return Err("Empty download".into());
+        }
+        let total = response.content_length().unwrap_or(0);
+        // Invalidate the old checkpoint before replacing any bytes.
+        remove_metadata(&meta).map_err(|e| format!("Failed to clear resume metadata: {e}"))?;
+        let file = File::create(&part).map_err(|e| format!("Failed to create file: {}", e))?;
+        let etag =
+            single_header(&response, header::ETAG).filter(|tag| total > 0 && strong_etag(tag));
+        if let (Some(hash), Some(etag)) = (sha256, etag) {
+            ResumeMetadata {
+                sha256: hash.into(),
+                etag: etag.into(),
+                total_size: total,
+            }
+            .save(&meta)
+            .map_err(|e| format!("Failed to save resume metadata: {e}"))?;
+        }
+        (file, 0, total, sha256.map(str::to_owned))
+    };
 
+    let report = |downloaded| {
+        progress(DownloadProgress {
+            downloaded,
+            total: total_size,
+            percentage: if total_size > 0 {
+                (downloaded as f64 / total_size as f64) * 100.0
+            } else {
+                0.0
+            },
+        })
+    };
+    report(downloaded);
     let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_progress_emit = 0u64;
+    let mut last_progress_emit = downloaded;
 
     while let Some(chunk_result) = stream.next().await {
         let chunk = chunk_result.map_err(|e| format!("Failed to read chunk: {}", e))?;
+        if total_size > 0 && chunk.len() as u64 > total_size - downloaded {
+            remove_metadata(&meta).map_err(|e| format!("Failed to clear resume metadata: {e}"))?;
+            return Err("Response exceeds the expected file size".into());
+        }
         file.write_all(&chunk)
             .map_err(|e| format!("Failed to write chunk: {}", e))?;
 
         downloaded += chunk.len() as u64;
 
-        let percentage = if total_size > 0 {
-            (downloaded as f64 / total_size as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        // Emit progress every 100KB or when we reach/exceed the total
-        if downloaded - last_progress_emit >= 1024 * 100 || downloaded >= total_size {
-            app.emit(
-                "download-progress",
-                DownloadProgress {
-                    downloaded,
-                    total: total_size,
-                    percentage,
-                },
-            )
-            .ok();
+        if downloaded != total_size && downloaded - last_progress_emit >= 1024 * 100 {
+            report(downloaded);
             last_progress_emit = downloaded;
         }
     }
 
+    if downloaded == 0 || (total_size > 0 && downloaded != total_size) {
+        return Err("Incomplete download".into());
+    }
     file.flush()
         .map_err(|e| format!("Failed to flush file: {}", e))?;
 
-    // Emit final 100% progress
-    if total_size > 0 {
-        app.emit(
-            "download-progress",
-            DownloadProgress {
-                downloaded,
-                total: downloaded.max(total_size), // Use actual downloaded size
-                percentage: 100.0,
-            },
-        )
-        .ok();
-    }
-
-    Ok(downloaded)
+    report(downloaded);
+    Ok(PendingDownload {
+        size: downloaded,
+        sha256: expected,
+    })
 }
 
 #[tauri::command]
@@ -175,24 +349,21 @@ pub async fn download_file(app: AppHandle, args: DownloadArgs) -> Result<Downloa
         return Err("File path is required".into());
     }
 
-    let max_retries = args.max_retries.unwrap_or(3);
-    let dest_path = PathBuf::from(&args.file_path);
-
     app.emit("download-start", serde_json::json!({ "url": args.url }))
         .ok();
-
-    match download_with_progress(
-        app.clone(),
-        &args.url,
-        &dest_path,
-        max_retries,
-        &args.network,
-    )
-    .await
-    {
+    let progress = |p| {
+        let _ = app.emit("download-progress", p);
+    };
+    let retry = |attempt, max_retries| {
+        let _ = app.emit(
+            "download-retry",
+            serde_json::json!({ "attempt": attempt, "maxRetries": max_retries }),
+        );
+    };
+    match download_with_progress(&args, progress, retry, verify_progress(app.clone())).await {
         Ok(total_bytes) => {
             let result = DownloadComplete {
-                file_path: args.file_path.clone(),
+                file_path: args.file_path,
                 total_bytes,
             };
             app.emit("download-complete", result.clone()).ok();
@@ -234,7 +405,17 @@ pub struct ExtractProgress {
 
 const PROGRESS_CHUNK: u64 = 4 * 1024 * 1024;
 
-fn compute_sha256(app: &AppHandle, path: &Path, total: u64) -> Result<String, String> {
+fn verify_progress(app: AppHandle) -> impl Fn(ExtractProgress) {
+    move |p| {
+        let _ = app.emit("verify-progress", p);
+    }
+}
+
+fn compute_sha256(
+    progress: impl Fn(ExtractProgress),
+    path: &Path,
+    total: u64,
+) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed to open archive for verification: {}", e))?;
     let mut hasher = Sha256::new();
@@ -253,18 +434,14 @@ fn compute_sha256(app: &AppHandle, path: &Path, total: u64) -> Result<String, St
         read_total += read as u64;
 
         if read_total - last_emit >= PROGRESS_CHUNK || read_total >= total {
-            app.emit(
-                "verify-progress",
-                ExtractProgress {
-                    current: read_total,
-                    total,
-                    file_name: path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                },
-            )
-            .ok();
+            progress(ExtractProgress {
+                current: read_total,
+                total,
+                file_name: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            });
             last_emit = read_total;
         }
     }
@@ -398,7 +575,7 @@ pub async fn extract_gzip(app: AppHandle, args: ExtractGzipArgs) -> Result<Strin
 
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         if let Some(expected) = expected {
-            let actual = compute_sha256(&app, &gzip_path, total)?;
+            let actual = compute_sha256(verify_progress(app.clone()), &gzip_path, total)?;
             if actual != expected {
                 return Err(format!(
                     "Checksum mismatch for downloaded dictionary: expected {}, got {}",

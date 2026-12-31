@@ -67,6 +67,7 @@ export async function downloadFile(
         url,
         filePath,
         maxRetries,
+        expectedSha256: options.gunzip?.expectedSha256 ?? null,
         network: getRuntimeNetworkSettings(),
       },
     });
@@ -76,7 +77,6 @@ export async function downloadFile(
         args: {
           gzipPath: result.filePath,
           destPath: options.gunzip.destPath,
-          expectedSha256: options.gunzip.expectedSha256 ?? null,
         },
       });
     }

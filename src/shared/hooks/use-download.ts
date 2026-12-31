@@ -59,6 +59,7 @@ export function useDownload() {
   const handleVerifyProgress = useCallback((progress: ExtractProgress) => {
     setState((prev) => ({
       ...prev,
+      isDownloading: false,
       isVerifying: true,
       extractProgress: progress,
     }));
